@@ -1,0 +1,966 @@
+import os
+import re
+import json
+import logging
+import tempfile
+import time
+import signal
+import subprocess
+from threading import Event
+from pathlib import Path
+from threading import Thread, RLock
+from collections import defaultdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+import telebot
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN environment variable is required")
+
+ADMIN_IDS = {
+    int(value.strip())
+    for value in os.getenv("ADMIN_IDS", "").split(",")
+    if value.strip().lstrip("-").isdigit()
+}
+DATA_FILE = Path(os.getenv("DATA_FILE", "bot_data.json"))
+MAX_TELEGRAM_TEXT = 3900
+# Delete the original configured-channel media post only after its links have
+# been saved and the live summary has been successfully published/updated.
+DELETE_SOURCE_AFTER_COLLECTION = os.getenv("DELETE_SOURCE_AFTER_COLLECTION", "true").strip().lower() in {"1", "true", "yes", "on"}
+# Render zero-downtime deploys may briefly run old and new instances together.
+# Render normally sends SIGTERM to the old instance after its deploy grace
+# period; keep the new instance healthy but do not start Telegram polling yet.
+RENDER_POLLING_START_DELAY = max(65, int(os.getenv("RENDER_POLLING_START_DELAY", "75")))
+shutdown_event = Event()
+
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode=None)
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+log = logging.getLogger("filename-gofile-organizer")
+data_lock = RLock()
+
+# Built-in noise words are deliberately conservative. Admin custom words are
+# applied as whole words/phrases and are persisted in JSON.
+BUILTIN_REMOVE_WORDS = [
+    "download now", "join our channel", "join channel", "watch online",
+    "uploaded by", "shared by", "forwarded from", "telegram",
+    "t.me", "www.",
+]
+
+DEFAULT_DATA = {
+    # The three workflows are independently configurable by private admin commands.
+    "channel_ids": {
+        "gofile": -1003701760731,
+        "caption": -1003809972498,
+        "hidden_name": -1003759240217,
+    },
+    "channel_id": None,  # legacy setting retained for backward compatibility
+    "custom_remove_words": [],
+    "collections": {},
+    "live_posts": {},
+}
+
+def load_data():
+    if not DATA_FILE.exists():
+        return json.loads(json.dumps(DEFAULT_DATA))
+    try:
+        with DATA_FILE.open("r", encoding="utf-8") as handle:
+            loaded = json.load(handle)
+        result = json.loads(json.dumps(DEFAULT_DATA))
+        if isinstance(loaded, dict):
+            result.update(loaded)
+        if not isinstance(result.get("custom_remove_words"), list):
+            result["custom_remove_words"] = []
+        if not isinstance(result.get("collections"), dict):
+            result["collections"] = {}
+        if not isinstance(result.get("live_posts"), dict):
+            result["live_posts"] = {}
+        if not isinstance(result.get("channel_ids"), dict):
+            result["channel_ids"] = dict(DEFAULT_DATA["channel_ids"])
+        else:
+            defaults = dict(DEFAULT_DATA["channel_ids"])
+            defaults.update(result["channel_ids"])
+            result["channel_ids"] = defaults
+        return result
+    except Exception:
+        log.exception("Could not read JSON storage; starting with defaults")
+        return json.loads(json.dumps(DEFAULT_DATA))
+
+data = load_data()
+# Existing convenient runtime views, backed by persistent JSON.
+collections = defaultdict(dict)
+for scope, groups in data.get("collections", {}).items():
+    if isinstance(groups, dict):
+        collections[str(scope)].update(groups)
+live_posts = {
+    str(key): value for key, value in data.get("live_posts", {}).items()
+}
+
+def save_data():
+    """Atomic JSON write. Use a Render persistent disk for restart durability."""
+    with data_lock:
+        data["collections"] = {str(k): v for k, v in collections.items()}
+        data["live_posts"] = {str(k): v for k, v in live_posts.items()}
+        DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(
+            prefix=DATA_FILE.name + ".", suffix=".tmp",
+            dir=str(DATA_FILE.parent),
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, ensure_ascii=False, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_name, DATA_FILE)
+        finally:
+            if os.path.exists(temp_name):
+                os.unlink(temp_name)
+
+def is_admin(user_id):
+    return bool(user_id and user_id in ADMIN_IDS)
+
+def private_admin_only(message):
+    if getattr(message.chat, "type", None) != "private":
+        bot.reply_to(message, "இந்த command-ஐ Bot private chat-ல் மட்டும் பயன்படுத்துங்கள்.")
+        return False
+    if not is_admin(getattr(message.from_user, "id", None)):
+        bot.reply_to(message, "⛔ Admin மட்டும் இந்த command-ஐ பயன்படுத்த முடியும்.")
+        return False
+    return True
+
+# Per-admin temporary state for /addchannel confirmation.
+pending_channel_setup = set()
+
+# ---------------------------------------------------------------------------
+# Filename cleaning and metadata extraction
+# ---------------------------------------------------------------------------
+URL_RE = re.compile(r"https?://[^\s<>\])}]+", re.I)
+QUALITY_RE = re.compile(r"(?i)\b(360|480|540|576|720|1080|1440|2160)\s*p\b")
+
+def extract_urls(text):
+    found = URL_RE.findall(text or "")
+    cleaned = []
+    for url in found:
+        url = url.rstrip(".,!?;:")
+        if url and url not in cleaned:
+            cleaned.append(url)
+    return cleaned
+
+def custom_words():
+    with data_lock:
+        return list(data.get("custom_remove_words", []))
+
+def clean_filename(value, apply_custom=True):
+    """Clean noisy release names while retaining release metadata."""
+    s = (value or "").strip()
+    if not s:
+        return ""
+
+    # Remove URLs, email-like handles, and common promotional fragments.
+    s = URL_RE.sub(" ", s)
+    s = re.sub(r"(?i)\b(?:https?://)?(?:www\.)?[a-z0-9-]+\.(?:com|in|net|org|xyz|io|co|me)\b", " ", s)
+    s = re.sub(r"(?i)\b(?:@[A-Za-z0-9_]{2,}|t\.me/[A-Za-z0-9_]+)\b", " ", s)
+    s = re.sub(
+        r"(?i)\b(?:join\s+(?:our\s+)?(?:telegram\s+)?channel|"
+        r"subscribe\s+now|watch\s+online|download\s+now|"
+        r"click\s+here|free\s+download|follow\s+us)\b",
+        " ", s,
+    )
+    s = re.sub(r"(?i)^\s*(?:uploaded\s+by|shared\s+by|forwarded\s+from)\s*[:\-]?\s*", "", s)
+
+    # Preserve dots inside known release tokens before normalizing punctuation.
+    s = s.replace("_", " ")
+    s = re.sub(r"(?i)\b(web)\s*[\.\-_ ]?\s*(dl)\b", "WEB-DL", s)
+    s = re.sub(r"(?i)\b(web)\s*[\.\-_ ]?\s*(rip)\b", "WEBRip", s)
+    s = re.sub(r"(?i)\b(blu)\s*[\.\-_ ]?\s*(ray)\b", "BluRay", s)
+    s = re.sub(r"(?i)\b(true)\s+web\s*dl\b", "TRUE WEB-DL", s)
+    s = re.sub(r"(?i)\b(480|540|576|720|1080|1440|2160)\s*p\b", r"\1p", s)
+    s = re.sub(r"(?i)\b(x\s*\.?\s*265)\b", "x265", s)
+    s = re.sub(r"(?i)\b(x\s*\.?\s*264)\b", "x264", s)
+    s = re.sub(r"(?i)\b(hevc|avc|aac|esub|hdr10|dovi|ddp?5?\.?1|atmos)\b",
+               lambda m: m.group(0).upper(), s)
+    # Remove file extension only from the end; it is not useful in a caption.
+    s = re.sub(r"(?i)\.(?:mkv|mp4|avi|mov|wmv|m4v|mp3|flac|srt|zip|rar|7z)$", "", s)
+
+    # Apply custom words conservatively as literal whole-word/phrase matches.
+    if apply_custom:
+        for word in custom_words():
+            word = str(word).strip()
+            if word:
+                s = re.sub(
+                    r"(?<!\w)" + re.escape(word) + r"(?!\w)",
+                    " ", s, flags=re.I,
+                )
+
+    # Remove remaining separator noise without deleting meaningful metadata.
+    s = s.replace(".", " ")
+    s = re.sub(r"\s*[-|•·]+\s*", " ", s)
+    s = re.sub(r"[^\w\s\[\]\(\)\+\,'&]", " ", s, flags=re.UNICODE)
+    s = re.sub(r"\s+", " ", s).strip(" _-")
+    return s
+
+def clean_caption_text(value):
+    """Remove configured noise words while preserving caption labels/format."""
+    if not value:
+        return ""
+    words = list(BUILTIN_REMOVE_WORDS) + custom_words()
+    output = []
+    for line in str(value).splitlines():
+        current = line
+        # Don't alter a line that consists only of a download URL.
+        if current.strip().startswith(("http://", "https://")):
+            output.append(current.strip())
+            continue
+        for word in sorted({str(w).strip() for w in words if str(w).strip()}, key=len, reverse=True):
+            pattern = r"(?<!\w)" + re.escape(word) + r"(?!\w)"
+            current = re.sub(pattern, "", current, flags=re.I)
+        current = re.sub(r"[ \t]{2,}", " ", current)
+        current = re.sub(r"[ \t]+([,:|])", r"\1", current)
+        current = re.sub(r"([,:|])[ \t]{2,}", r"\1 ", current)
+        current = current.strip(" \t-–|•")
+        if current:
+            output.append(current)
+    result = "\n".join(output).strip()
+    return result[:1024]
+
+def quality_rank(text):
+    match = QUALITY_RE.search(text or "")
+    return int(match.group(1)) if match else 999
+
+def extract_size_gb(value):
+    match = re.search(r"(?i)\b(\d+(?:\.\d+)?)\s*(GB|GIB|MB|MIB)\b", value or "")
+    if not match:
+        return None
+    amount = float(match.group(1))
+    return amount if match.group(2).upper().startswith("G") else amount / 1024.0
+
+def content_key(filename):
+    value = clean_filename(filename)
+    # Keep year, language, season and episode; strip only quality/codec/size.
+    value = re.sub(r"(?i)\b(?:360|480|540|576|720|1080|1440|2160)p\b", " ", value)
+    value = re.sub(
+        r"(?i)\b(?:web-dl|webrip|bluray|hdtv|hdrip|avc|hevc|x264|x265|"
+        r"aac|esub|hdr10|dovi|atmos)\b", " ", value,
+    )
+    value = re.sub(r"(?i)\b\d+(?:\.\d+)?\s*(?:mb|gb|mib|gib)\b", " ", value)
+    value = re.sub(r"\s+", " ", value).strip(" -_")
+    return value.casefold() or "unknown"
+
+def get_media_original_filename(message):
+    """Return only Telegram's actual file metadata; never infer from caption."""
+    document = getattr(message, "document", None)
+    video = getattr(message, "video", None)
+    audio = getattr(message, "audio", None)
+    candidates = [
+        getattr(document, "file_name", None),
+        getattr(video, "file_name", None),
+        getattr(audio, "file_name", None),
+    ]
+    for candidate in candidates:
+        if candidate and str(candidate).strip():
+            name = str(candidate).strip()
+            if name.casefold() not in {"file", "document", "video", "audio", "unknown"}:
+                return name
+    return None
+
+def message_body(message):
+    return "\n".join(
+        part for part in [
+            getattr(message, "text", "") or "",
+            getattr(message, "caption", "") or "",
+        ] if part
+    )
+
+# ---------------------------------------------------------------------------
+# Link collection and live summary
+# ---------------------------------------------------------------------------
+def message_scope(message):
+    # Keep private-chat collections separated by user; channel collections by chat.
+    if getattr(message.chat, "type", None) == "private" and getattr(message, "from_user", None):
+        return str(message.from_user.id)
+    return str(message.chat.id)
+
+def add_message_to_collection(message):
+    scope_id = message_scope(message)
+    body = message_body(message)
+    urls = extract_urls(body)
+    if not urls:
+        return scope_id, 0, "no_links"
+
+    original_name = get_media_original_filename(message)
+    if original_name:
+        filename = original_name
+    else:
+        # Link-post text is needed for collection heading; remove URLs first.
+        filename = URL_RE.sub(" ", body)
+        filename = next((line.strip() for line in filename.splitlines() if line.strip()), "")
+    cleaned = clean_filename(filename) or "Unknown File"
+    group_key = content_key(cleaned)
+    bucket = collections[scope_id].setdefault(
+        group_key, {"title": cleaned, "items": {}, "kind": "series" if re.search(
+            r"(?i)\b(?:S\d{1,2}E\d{1,3}|Season\s*\d+|Episode\s*\d+)\b", cleaned
+        ) else "movie"}
+    )
+
+    added = 0
+    for url in urls:
+        if url in bucket["items"]:
+            continue
+        metadata = body + " " + cleaned
+        bucket["items"][url] = {
+            "url": url,
+            "name": cleaned,
+            "quality": quality_rank(metadata),
+            "size_gb": extract_size_gb(metadata),
+        }
+        added += 1
+    if added:
+        save_data()
+    return scope_id, added, "ok"
+
+def all_items(scope_id):
+    result = []
+    for bucket in collections[str(scope_id)].values():
+        result.extend(bucket.get("items", {}).values())
+    return sorted(result, key=lambda item: (
+        item.get("quality", 999), item.get("name", "").casefold(), item.get("url", "")
+    ))
+
+def build_live_summary(scope_id):
+    groups = collections[str(scope_id)]
+    if not groups:
+        return "இன்னும் cloud links வரவில்லை."
+    sections = []
+    ordered_groups = sorted(groups.values(), key=lambda b: (
+        b.get("kind", "movie"), b.get("title", "").casefold()
+    ))
+    for kind, label in (("movie", "🎬 MOVIES"), ("series", "📺 WEB SERIES")):
+        kind_groups = [b for b in ordered_groups if b.get("kind", "movie") == kind]
+        if not kind_groups:
+            continue
+        sections.append(label)
+        for bucket in kind_groups:
+            items = sorted(bucket.get("items", {}).values(), key=lambda item: (
+                item.get("quality", 999), item.get("url", "")
+            ))
+            lines = [f"🎞️ {bucket.get('title', 'Unknown File')}", "", "📥 ALL QUALITY LINKS"]
+            for item in items:
+                quality = f"{item.get('quality')}p" if item.get("quality", 999) != 999 else "Quality ?"
+                size = item.get("size_gb")
+                size_text = ""
+                if size is not None:
+                    size_text = f" – {size:.2f}GB" if size >= 1 else f" – {size * 1024:.0f}MB"
+                lines.extend([f"{quality}{size_text}", item.get("url", ""), ""])
+            large = [
+                item for item in items
+                if item.get("size_gb") is not None and item["size_gb"] > 4
+            ]
+            lines.extend(["━━━━━━━━━━━━━━━━━━", "🔥 4GB+ FILES"])
+            if large:
+                for item in large:
+                    quality = f"{item.get('quality')}p" if item.get("quality", 999) != 999 else "Quality ?"
+                    lines.extend([f"{quality} – {item['size_gb']:.2f}GB", item.get("url", "")])
+            else:
+                lines.append("இன்னும் 4GB-க்கு மேல் files இல்லை.")
+            sections.append("\n".join(lines))
+    result = "\n\n".join(sections)
+    if len(result) > MAX_TELEGRAM_TEXT:
+        result = result[:MAX_TELEGRAM_TEXT - 80] + "\n\n…Summary நீளமாக உள்ளது. /links மூலம் எல்லா URLs-ஐப் பெறுங்கள்."
+    return result
+
+def live_keyboard(scope_id):
+    keyboard = InlineKeyboardMarkup()
+    keyboard.add(InlineKeyboardButton(
+        "📋 Copy All Quality Links", callback_data=f"copy_all:{scope_id}"
+    ))
+    keyboard.add(InlineKeyboardButton(
+        "📋 Copy 4GB+ Links", callback_data=f"copy_large:{scope_id}"
+    ))
+    return keyboard
+
+def publish_or_update_live_post(scope_id, chat_id):
+    text = build_live_summary(scope_id)
+    message_id = live_posts.get(str(scope_id))
+    if message_id:
+        try:
+            bot.edit_message_text(
+                text, chat_id, int(message_id),
+                reply_markup=live_keyboard(scope_id),
+                disable_web_page_preview=True,
+            )
+            return
+        except Exception as exc:
+            log.info("Live summary edit failed; sending a new one: %s", exc)
+    sent = bot.send_message(
+        chat_id, text, reply_markup=live_keyboard(scope_id),
+        disable_web_page_preview=True,
+    )
+    live_posts[str(scope_id)] = sent.message_id
+    save_data()
+
+# ---------------------------------------------------------------------------
+# Three channel workflows
+# ---------------------------------------------------------------------------
+CHANNEL_KEYS = {
+    "1": "gofile",
+    "2": "caption",
+    "3": "hidden_name",
+}
+CHANNEL_LABELS = {
+    "gofile": "Gofile Process",
+    "caption": "Movie / Web Series Caption Format",
+    "hidden_name": "Hidden Original Filename -> Caption",
+}
+
+
+def current_channel_id(key):
+    ids = data.get("channel_ids", {})
+    return ids.get(key)
+
+
+def clean_release_caption(value):
+    """Remove promo/username/link noise while retaining release information and extension."""
+    s = (value or "").strip()
+    if not s:
+        return ""
+    s = URL_RE.sub(" ", s)
+    s = re.sub(r"(?i)\b(?:www\.)?[a-z0-9-]+\.(?:com|in|net|org|xyz|io|co|me)\b", " ", s)
+    s = re.sub(r"(?i)@[A-Za-z0-9_]{2,}", " ", s)
+    s = re.sub(r"(?i)\b(?:uploaded\s+by|shared\s+by|forwarded\s+from|join\s+(?:our\s+)?channel|join\s+telegram|subscribe\s+now|download\s+now|watch\s+online|click\s+here|follow\s+us)\b", " ", s)
+    s = re.sub(r"(?im)^\s*(?:🔥|📢|📥|👇|➡️|⚡|channel\s*:|admin\s*:).*?$", " ", s)
+    s = s.replace("_", " ")
+    # Keep a real extension at the end of the release caption.
+    ext_match = re.search(r"(?i)(\.(?:mkv|mp4|avi|mov|wmv|m4v))\s*$", s)
+    extension = ext_match.group(1).lower() if ext_match else ""
+    if extension:
+        s = s[:ext_match.start()]
+    s = re.sub(r"(?i)\bweb[ ._-]*dl\b", "WEB-DL", s)
+    s = re.sub(r"(?i)\bweb[ ._-]*rip\b", "WEBRip", s)
+    s = re.sub(r"(?i)\bblu[ ._-]*ray\b", "BluRay", s)
+    s = re.sub(r"(?i)\btrue\s+web[ ._-]*dl\b", "TRUE WEB-DL", s)
+    s = re.sub(r"(?i)\b(\d{3,4})\s*p\b", r"\1p", s)
+    s = re.sub(r"(?i)\bS(\d{1,2})\s*E(\d{1,3})\b", lambda m: f"S{int(m.group(1)):02d} EP {int(m.group(2)):02d}", s)
+    s = re.sub(r"(?i)\bSeason\s*(\d{1,2})\s*Episode\s*(\d{1,3})\b", lambda m: f"S{int(m.group(1)):02d} EP {int(m.group(2)):02d}", s)
+    # Protect hyphens that are part of release labels before spacing separators.
+    protected = {}
+    for index, token in enumerate(("TRUE WEB-DL", "WEB-DL", "BD-Rip", "WEBRip", "BluRay")):
+        placeholder = f"ZZTOKEN{index}ZZ"
+        pattern = re.compile(re.escape(token), re.I)
+        if pattern.search(s):
+            s = pattern.sub(placeholder, s)
+            protected[placeholder] = token
+    # Dots are release separators; preserve decimal codec values such as DDP5.1.
+    decimals = {}
+    def keep_decimal(match):
+        key = f"ZZDECIMAL{len(decimals)}ZZ"
+        decimals[key] = match.group(0)
+        return key
+    s = re.sub(r"(?<=\d)\.(?=\d)", keep_decimal, s)
+    s = s.replace(".", " ")
+    for placeholder, decimal in decimals.items():
+        s = s.replace(placeholder, decimal)
+    s = re.sub(r"\s*[-|•·]+\s*", " - ", s)
+    for placeholder, token in protected.items():
+        s = s.replace(placeholder, token)
+    s = re.sub(r"\s+", " ", s).strip(" -_|")
+    s = re.sub(r"\s*\(\s*", " (", s)
+    s = re.sub(r"\s*\)\s*", ") ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if extension:
+        s += extension
+    return s[:1024]
+
+
+def extract_hidden_video_title(message):
+    """Try embedded video metadata tags if Telegram did not expose a filename.
+
+    Telegram's Bot API often omits the original filename for messages sent as
+    Video. This fallback reads embedded title/description tags with ffprobe.
+    It cannot recover a filename that is not present in the uploaded media.
+    """
+    video = getattr(message, "video", None)
+    media = video or getattr(message, "document", None)
+    file_id = getattr(media, "file_id", None) if media else None
+    if not file_id:
+        return None
+    try:
+        info = bot.get_file(file_id)
+        # Avoid attempting very large downloads through Telegram's Bot API.
+        if getattr(info, "file_size", 0) and info.file_size > 20 * 1024 * 1024:
+            log.info("Skip embedded metadata read: media exceeds Bot API download limit")
+            return None
+        payload = bot.download_file(info.file_path)
+        suffix = Path(getattr(info, "file_path", "video.bin")).suffix or ".bin"
+        with tempfile.NamedTemporaryFile(suffix=suffix) as temp:
+            temp.write(payload)
+            temp.flush()
+            result = subprocess.run(
+                ["ffprobe", "-v", "quiet", "-show_entries",
+                 "format_tags=title,filename,description,comment",
+                 "-of", "json", temp.name],
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+        if result.returncode != 0:
+            return None
+        parsed = json.loads(result.stdout or "{}")
+        tags = parsed.get("format", {}).get("tags", {})
+        for key in ("title", "filename", "description", "comment"):
+            value = tags.get(key) or tags.get(key.upper())
+            if value and str(value).strip():
+                candidate = str(value).strip()
+                candidate = re.sub(r"(?i)\.(?:mkv|mp4|avi|mov|wmv|m4v)$", "", candidate)
+                if len(candidate) > 3 and candidate.casefold() not in {"video", "unknown", "file"}:
+                    return candidate
+    except FileNotFoundError:
+        log.warning("ffprobe is not installed; cannot inspect hidden video metadata")
+    except Exception:
+        log.exception("Could not inspect embedded video filename metadata")
+    return None
+
+
+def process_gofile_channel(message):
+    """Keep only Gofile URLs in the post; do not collect unrelated domains."""
+    body = message_body(message)
+    urls = [u for u in extract_urls(body) if re.search(r"(?i)(?:^|//)(?:www\.)?gofile\.io/", u)]
+    if not urls:
+        return
+    # Keep non-link title text, remove promo/user handles, and append only Gofile links.
+    title = URL_RE.sub(" ", body)
+    title = clean_caption_text(title)
+    new_text = "\n".join(part for part in (title, *urls) if part).strip()[:1024]
+    try:
+        if getattr(message, "caption", None) is not None:
+            bot.edit_message_caption(chat_id=message.chat.id, message_id=message.message_id, caption=new_text or "\n".join(urls))
+        elif getattr(message, "text", None):
+            bot.edit_message_text(new_text or "\n".join(urls), chat_id=message.chat.id, message_id=message.message_id, disable_web_page_preview=True)
+        log.info("Gofile-only post processed in channel %s", message.chat.id)
+    except Exception:
+        log.exception("Could not edit Gofile channel post")
+
+
+def process_caption_channel(message):
+    """Normalize any incoming caption into a clean movie/series release name."""
+    if not any(getattr(message, kind, None) for kind in ("document", "video", "audio")):
+        return
+    source = get_media_original_filename(message) or getattr(message, "caption", None) or ""
+    formatted = clean_release_caption(source)
+    if not formatted:
+        return
+    if formatted == (getattr(message, "caption", "") or "").strip():
+        return
+    try:
+        bot.edit_message_caption(chat_id=message.chat.id, message_id=message.message_id, caption=formatted)
+        log.info("Standardized movie/series caption in channel %s", message.chat.id)
+    except Exception:
+        log.exception("Could not update formatted caption in channel %s", message.chat.id)
+
+
+def process_hidden_name_channel(message):
+    """If Telegram has no filename, try embedded metadata and add it to caption."""
+    if not getattr(message, "video", None):
+        return
+    existing_filename = get_media_original_filename(message)
+    if existing_filename:
+        log.info("Video already has filename metadata; leaving channel post unchanged")
+        return
+    hidden_name = extract_hidden_video_title(message)
+    if not hidden_name:
+        log.info("No embedded original filename/title found for video in channel %s", message.chat.id)
+        return
+    caption = (getattr(message, "caption", None) or "").strip()
+    if hidden_name.casefold() in caption.casefold():
+        return
+    updated = (caption + "\n" + hidden_name).strip() if caption else hidden_name
+    try:
+        bot.edit_message_caption(chat_id=message.chat.id, message_id=message.message_id, caption=updated[:1024])
+        log.info("Embedded filename added to caption in channel %s", message.chat.id)
+    except Exception:
+        log.exception("Could not add embedded filename to caption")
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+@bot.message_handler(commands=["start", "help"])
+def start(message):
+    bot.reply_to(
+        message,
+        "👋 Filename Cleaner & Gofile Auto Collection Bot\n\n"
+        "• Filename text அனுப்பினால் clean செய்து தரும்.\n"
+        "• /caption — Reply செய்த Channel media caption-ஐ clean செய்யவும்.\n"
+        "• Bulk Caption Clean — Configured Channel-ல் பல Files/Album வந்தால் தானாக clean ஆகும்.\n"
+        "• /links — collected URLs\n"
+        "• /clear — உங்கள் collection clear\n"
+        "• Channel 1: Gofile link மட்டும் வைத்துக்கொள்ளும்.\n"
+        "• Channel 2: Movie / Web Series caption format செய்யும்.\n"
+        "• Channel 3: Video-வில் filename இல்லையெனில் embedded title கண்டுபிடித்து caption-ல் சேர்க்க முயலும்.\n\n"
+        "Admin commands (private chat): /channels, /setchannel1 ID, /setchannel2 ID, /setchannel3 ID\n"
+        "• /words, /addword, /delword, /clearwords",
+    )
+
+@bot.message_handler(commands=["caption", "rename"])
+def rename_reply(message):
+    """Edit caption only; never re-upload or rename the underlying file."""
+    target = getattr(message, "reply_to_message", None)
+    if not target:
+        bot.reply_to(message, "Caption மாற்ற வேண்டிய Channel File message-க்கு Reply செய்து /caption கொடுங்கள்.")
+        return
+    if not getattr(target, "caption", None):
+        bot.reply_to(message, "இந்த File-ல் Caption இல்லை. Caption உள்ள Media-க்கு மட்டும் edit செய்ய முடியும்.")
+        return
+    cleaned = clean_caption_text(target.caption)
+    if not cleaned or cleaned == target.caption:
+        bot.reply_to(message, "ℹ️ Caption-ல் மாற்றம் தேவையில்லை.")
+        return
+    try:
+        bot.edit_message_caption(
+            chat_id=target.chat.id,
+            message_id=target.message_id,
+            caption=cleaned,
+        )
+        bot.reply_to(message, "✅ Caption மட்டும் மாற்றப்பட்டது. Original File / Filename மாற்றப்படவில்லை.")
+    except Exception as exc:
+        log.exception("Caption edit failed")
+        bot.reply_to(
+            message,
+            "❌ Telegram இந்த Message-ன் Caption-ஐ Edit செய்ய அனுமதிக்கவில்லை.\n"
+            "Channel-ல் Bot-க்கு Edit Messages permission இருக்க வேண்டும்; Bot-ஆல் edit செய்யக்கூடிய message ஆகவும் இருக்க வேண்டும்.\n"
+            f"Details: {exc}",
+        )
+
+@bot.message_handler(commands=["words"])
+def show_words(message):
+    if not private_admin_only(message):
+        return
+    words = custom_words()
+    bot.reply_to(message, "🧹 Custom Remove Words:\n" + ("\n".join(f"• {w}" for w in words) if words else "எதுவும் சேர்க்கப்படவில்லை."))
+
+@bot.message_handler(commands=["addword"])
+def add_word(message):
+    if not private_admin_only(message):
+        return
+    word = (message.text or "").partition(" ")[2].strip()
+    if not word:
+        bot.reply_to(message, "பயன்பாடு: /addword unwantedword")
+        return
+    if len(word) > 80 or "\n" in word:
+        bot.reply_to(message, "ஒரு வார்த்தை அல்லது குறுகிய phrase மட்டும் கொடுக்கவும் (அதிகபட்சம் 80 எழுத்துகள்).")
+        return
+    with data_lock:
+        words = data.setdefault("custom_remove_words", [])
+        if any(str(item).casefold() == word.casefold() for item in words):
+            bot.reply_to(message, "இந்த word ஏற்கனவே உள்ளது.")
+            return
+        words.append(word)
+        save_data()
+    bot.reply_to(message, f"✅ '{word}' சேர்க்கப்பட்டது.")
+
+@bot.message_handler(commands=["delword"])
+def delete_word(message):
+    if not private_admin_only(message):
+        return
+    word = (message.text or "").partition(" ")[2].strip()
+    if not word:
+        bot.reply_to(message, "பயன்பாடு: /delword unwantedword")
+        return
+    with data_lock:
+        words = data.setdefault("custom_remove_words", [])
+        remaining = [item for item in words if str(item).casefold() != word.casefold()]
+        if len(remaining) == len(words):
+            bot.reply_to(message, "அந்த word பட்டியலில் இல்லை.")
+            return
+        data["custom_remove_words"] = remaining
+        save_data()
+    bot.reply_to(message, f"✅ '{word}' நீக்கப்பட்டது.")
+
+@bot.message_handler(commands=["clearwords"])
+def clear_words(message):
+    if not private_admin_only(message):
+        return
+    with data_lock:
+        data["custom_remove_words"] = []
+        save_data()
+    bot.reply_to(message, "✅ Custom Remove Words மட்டும் clear செய்யப்பட்டது.")
+
+@bot.message_handler(commands=["channels"])
+def show_channels(message):
+    if not private_admin_only(message):
+        return
+    ids = data.get("channel_ids", {})
+    lines = ["⚙️ மூன்று Channel Settings:"]
+    for number, key in CHANNEL_KEYS.items():
+        lines.append(f"{number}. {CHANNEL_LABELS[key]}: {ids.get(key)}")
+    lines.append("\nChange செய்ய: /setchannel1 -100... அல்லது /setchannel2 -100... அல்லது /setchannel3 -100...")
+    bot.reply_to(message, "\n".join(lines))
+
+
+def set_channel_from_command(message, number):
+    if not private_admin_only(message):
+        return
+    raw = (message.text or "").partition(" ")[2].strip()
+    if not re.fullmatch(r"-100\d{6,}", raw):
+        bot.reply_to(message, f"பயன்பாடு: /setchannel{number} -1001234567890")
+        return
+    channel_id = int(raw)
+    key = CHANNEL_KEYS[number]
+    try:
+        chat = bot.get_chat(channel_id)
+        if getattr(chat, "type", None) != "channel":
+            bot.reply_to(message, "❌ இந்த ID Telegram Channel அல்ல.")
+            return
+        member = bot.get_chat_member(channel_id, bot.get_me().id)
+        if getattr(member, "status", None) != "administrator":
+            bot.reply_to(message, "❌ Bot இந்த Channel-ல் Admin இல்லை. முதலில் Admin ஆக add செய்யுங்கள்.")
+            return
+        if getattr(member, "can_edit_messages", True) is False:
+            bot.reply_to(message, "❌ Bot-க்கு Edit Messages permission கொடுக்க வேண்டும்.")
+            return
+        with data_lock:
+            data.setdefault("channel_ids", {})[key] = channel_id
+            save_data()
+        bot.reply_to(message, f"✅ {CHANNEL_LABELS[key]} Channel மாற்றப்பட்டது.\n{getattr(chat, 'title', 'Channel')}\n{channel_id}")
+    except Exception as exc:
+        log.exception("Channel ID update failed")
+        bot.reply_to(message, f"❌ Channel சரிபார்க்க முடியவில்லை: {exc}")
+
+
+@bot.message_handler(commands=["setchannel1"])
+def set_channel1(message):
+    set_channel_from_command(message, "1")
+
+
+@bot.message_handler(commands=["setchannel2"])
+def set_channel2(message):
+    set_channel_from_command(message, "2")
+
+
+@bot.message_handler(commands=["setchannel3"])
+def set_channel3(message):
+    set_channel_from_command(message, "3")
+
+
+@bot.message_handler(commands=["addchannel"])
+def add_channel_legacy(message):
+    if private_admin_only(message):
+        bot.reply_to(message, "இப்போது தனித்தனி Channel மாற்றம் செய்யலாம்:\n/setchannel1 ID\n/setchannel2 ID\n/setchannel3 ID\n/channels")
+
+
+@bot.message_handler(commands=["removechannel"])
+def remove_channel_legacy(message):
+    if not private_admin_only(message):
+        return
+    bot.reply_to(message, "ஒரு Channel மட்டும் மாற்ற வேண்டுமெனில் அதற்கான /setchannel1, /setchannel2 அல்லது /setchannel3 command-ல் புதிய ID கொடுங்கள். தற்போதைய மூன்று ID-களும் மாற்றமின்றி உள்ளன.")
+
+@bot.message_handler(commands=["done"])
+def done(message):
+    # Backward-compatible legacy command; live collection does not require it.
+    scope_id = message_scope(message)
+    bot.send_message(
+        message.chat.id, build_live_summary(scope_id),
+        reply_markup=live_keyboard(scope_id),
+        disable_web_page_preview=True,
+    )
+
+@bot.message_handler(commands=["links"])
+def links(message):
+    items = all_items(message_scope(message))
+    if not items:
+        bot.reply_to(message, "இன்னும் links இல்லை.")
+        return
+    text = "\n".join(item["url"] for item in items)
+    for offset in range(0, len(text), MAX_TELEGRAM_TEXT):
+        bot.send_message(message.chat.id, text[offset:offset + MAX_TELEGRAM_TEXT], disable_web_page_preview=True)
+
+@bot.message_handler(commands=["clear"])
+def clear(message):
+    scope_id = message_scope(message)
+    collections.pop(str(scope_id), None)
+    live_posts.pop(str(scope_id), None)
+    save_data()
+    bot.reply_to(message, "Collection clear செய்யப்பட்டது.")
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("copy_all:") or call.data.startswith("copy_large:"))
+def copy_links_callback(call):
+    try:
+        action, raw_scope = call.data.split(":", 1)
+        scope_id = str(int(raw_scope))
+    except (ValueError, AttributeError):
+        bot.answer_callback_query(call.id, "Invalid request.")
+        return
+    items = all_items(scope_id)
+    if action == "copy_large":
+        items = [item for item in items if item.get("size_gb") is not None and item["size_gb"] > 4]
+    if not items:
+        bot.answer_callback_query(call.id, "இந்தப் பகுதியில் links இல்லை.")
+        return
+    text = "\n".join(item["url"] for item in items)
+    for offset in range(0, len(text), MAX_TELEGRAM_TEXT):
+        bot.send_message(call.message.chat.id, text[offset:offset + MAX_TELEGRAM_TEXT], disable_web_page_preview=True)
+    bot.answer_callback_query(call.id, "URL list அனுப்பப்பட்டது; long-press செய்து Copy செய்யுங்கள்.")
+
+# ---------------------------------------------------------------------------
+# Incoming messages: admin setup, cleaner, and private-chat collection
+# ---------------------------------------------------------------------------
+@bot.message_handler(content_types=["text", "document", "video", "audio"])
+def handle_input(message):
+    # Consume the next plain-text reply after an admin starts /addchannel.
+    if (
+        message.content_type == "text"
+        and getattr(message.chat, "type", None) == "private"
+        and message.from_user
+        and message.from_user.id in pending_channel_setup
+        and not (message.text or "").startswith("/")
+    ):
+        pending_channel_setup.discard(message.from_user.id)
+        validate_and_save_channel(message)
+        return
+
+    if message.content_type == "text" and (message.text or "").startswith("/"):
+        return
+
+    # Link collection in private bot chat remains available as in the original.
+    body = message_body(message)
+    if extract_urls(body):
+        scope_id, added, status = add_message_to_collection(message)
+        if status == "ok":
+            bot.reply_to(message, f"✅ {added} புதிய link(s) collect ஆனது.")
+            try:
+                publish_or_update_live_post(scope_id, message.chat.id)
+            except Exception:
+                log.exception("Could not publish private-chat summary")
+        return
+
+    # Debug Telegram's Video metadata so we can verify whether Telegram
+    # actually sends the original filename when the user uses "Send as Video".
+    if getattr(message, "video", None):
+        video = message.video
+        log.info(
+            "VIDEO DEBUG | file_name=%r | mime_type=%r | file_size=%r | duration=%r",
+            getattr(video, "file_name", None),
+            getattr(video, "mime_type", None),
+            getattr(video, "file_size", None),
+            getattr(video, "duration", None),
+        )
+
+    original = get_media_original_filename(message)
+    raw = original if original else (message.text or "")
+    if raw.strip() and message.content_type == "text":
+        bot.reply_to(message, clean_filename(raw))
+
+@bot.channel_post_handler(content_types=["text", "photo", "document", "video", "audio"])
+def handle_private_channel_post(message):
+    """Route each channel post to exactly one of the three independent workflows."""
+    chat_id = int(message.chat.id)
+    ids = data.get("channel_ids", {})
+    if ids.get("gofile") and chat_id == int(ids["gofile"]):
+        process_gofile_channel(message)
+        return
+    if ids.get("caption") and chat_id == int(ids["caption"]):
+        process_caption_channel(message)
+        return
+    if ids.get("hidden_name") and chat_id == int(ids["hidden_name"]):
+        process_hidden_name_channel(message)
+        return
+    # Legacy single-channel config: retain old cleaner/collection behavior only
+    # if an old installation still has channel_id and it is not one of the new IDs.
+    legacy = data.get("channel_id")
+    if not legacy or chat_id != int(legacy) or chat_id in {int(v) for v in ids.values() if v}:
+        return
+    body = message_body(message)
+    if getattr(message, "caption", None) and any(
+        getattr(message, kind, None) for kind in ("photo", "document", "video", "audio")
+    ):
+        cleaned_caption = clean_caption_text(message.caption)
+        if cleaned_caption and cleaned_caption != message.caption:
+            try:
+                bot.edit_message_caption(chat_id=message.chat.id, message_id=message.message_id, caption=cleaned_caption)
+            except Exception:
+                log.exception("Could not edit legacy channel caption")
+    if "📥 ALL QUALITY LINKS" in body or not extract_urls(body):
+        return
+    try:
+        scope_id, added, status = add_message_to_collection(message)
+        if status == "ok" and added:
+            publish_or_update_live_post(scope_id, message.chat.id)
+            is_media = any(getattr(message, kind, None) for kind in ("photo", "document", "video", "audio"))
+            if DELETE_SOURCE_AFTER_COLLECTION and is_media and (message.caption or "").strip():
+                try:
+                    bot.delete_message(message.chat.id, message.message_id)
+                except Exception:
+                    log.exception("Could not delete legacy source channel post")
+    except Exception:
+        log.exception("Legacy channel post collection failed")
+
+# ---------------------------------------------------------------------------
+# Render health endpoint
+# ---------------------------------------------------------------------------
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path not in ("/", "/health"):
+            self.send_response(404)
+            self.end_headers()
+            self.wfile.write(b"Not Found")
+            return
+        body = b"OK - MY CINI SPOT 3-Channel Processor is running"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        return
+
+def start_render_web_server():
+    port = int(os.getenv("PORT", "10000"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    Thread(target=server.serve_forever, daemon=True, name="render-health-server").start()
+    log.info("Render health server listening on 0.0.0.0:%s", port)
+    return server
+
+def handle_shutdown(signum, frame):
+    """Stop this instance cleanly when Render replaces or stops it."""
+    log.info("Received shutdown signal %s; stopping Telegram polling", signum)
+    shutdown_event.set()
+    try:
+        bot.stop_polling()
+    except Exception:
+        log.exception("Error while requesting Telegram polling shutdown")
+
+
+if __name__ == "__main__":
+    # Start the HTTP health endpoint immediately so Render can mark this
+    # deployment healthy while Telegram polling remains paused.
+    start_render_web_server()
+    signal.signal(signal.SIGTERM, handle_shutdown)
+    signal.signal(signal.SIGINT, handle_shutdown)
+
+    log.info("MY CINI SPOT 3-channel bot process started; DELETE_SOURCE_AFTER_COLLECTION=%s", DELETE_SOURCE_AFTER_COLLECTION)
+    log.info(
+        "Render deployment safety: waiting %s seconds before Telegram polling "
+        "so the previous zero-downtime deployment instance can stop",
+        RENDER_POLLING_START_DELAY,
+    )
+
+    # The old Render instance is normally terminated during this grace period.
+    # If this instance itself is stopped while waiting, do not start polling.
+    if not shutdown_event.wait(RENDER_POLLING_START_DELAY):
+        log.info("Startup grace period complete; starting the single Telegram poller")
+        try:
+            # infinity_polling handles transient polling errors internally.
+            # The startup delay is the important protection against Render's
+            # old/new instance overlap during zero-downtime deployments.
+            bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
+        except Exception:
+            if not shutdown_event.is_set():
+                log.exception("Telegram polling stopped unexpectedly")
+                raise
+    else:
+        log.info("Shutdown requested before polling started; exiting safely")
